@@ -160,6 +160,20 @@
                 font-size: 12px; line-height: 1.35; white-space: nowrap; transform: translate(-50%, calc(-100% - 10px)); }
   .chart .tip b { font-size: 13px; }
   .chart .none { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .rt-kpis { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .kpi .s { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .rt-notice { margin-top: 14px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line);
+               border-left: 4px solid var(--danger); background: var(--surface); font-size: 13px; }
+  .rt-wrap { max-height: 640px; overflow: auto; }
+  .chart .line.comb { stroke: var(--accent); }
+  .chart .pt.comb { stroke: var(--accent); }
+  .chart .pt.comb.on { fill: var(--accent); }
+  .chart-legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .chart-legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .chart-legend i.l1 { background: var(--brand); }
+  .chart-legend i.l2 { background: var(--accent); }
+  .rt-evo { margin-top: 14px; max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+  .rt-evo table { font-size: 13px; }
   .pager { display: flex; align-items: center; gap: 10px; justify-content: flex-end; margin-top: 10px; color: var(--muted); }
   .muted { color: var(--muted); }
 </style>
@@ -170,6 +184,7 @@
   <nav role="tablist">
     <button role="tab" id="tab-atr" aria-selected="true" aria-controls="panel-atr">CTV Attribution report - Client</button>
     <button role="tab" id="tab-opt" aria-selected="false" aria-controls="panel-opt">CTV Attribution report Optimization - Internal</button>
+    <button role="tab" id="tab-rt" aria-selected="false" aria-controls="panel-rt">Retargeting Web &amp; CTV - Internal</button>
   </nav>
 </header>
 
@@ -222,6 +237,31 @@
       </div>
       <div class="table-wrap"><table id="tbl-opt"></table></div>
       <div class="pager" id="pager-opt"></div>
+    </div>
+  </section>
+  <!-- ======================= RETARGETING WEB & CTV - INTERNAL ======================= -->
+  <section class="panel" id="panel-rt" role="tabpanel" aria-labelledby="tab-rt" hidden>
+    <div class="drop" id="drop-rt" tabindex="0">
+      <strong>Drop the web retargeting report here</strong>
+      <span>or click to browse (.xlsx or .csv, e.g. web_retargeting_DD_MM_YYYY)</span>
+    </div>
+    <input type="file" id="file-rt" accept=".csv,.xlsx" hidden>
+    <div class="error" id="err-rt" role="alert"></div>
+    <div id="out-rt" hidden>
+      <div class="filters" id="filters-rt"></div>
+      <div class="rt-notice" id="notice-rt" hidden></div>
+      <div class="kpis rt-kpis" id="kpis-rt"></div>
+      <div class="chart-card">
+        <h3>Daily Cost per Visit: CTV, then CTV + Retargeting</h3>
+        <div class="chart" id="chart-rt"></div>
+        <div class="scroll rt-evo"><table id="tbl-rt-evo"></table></div>
+      </div>
+      <div class="rtables" id="tables-rt"></div>
+      <div class="toolbar">
+        <span class="muted" id="info-rt"></span>
+        <button class="btn ghost" id="clear-rt">Clear filters</button>
+      </div>
+      <div class="table-wrap rt-wrap"><table id="tbl-rt"></table></div>
     </div>
   </section>
 </main>
@@ -963,6 +1003,366 @@ document.getElementById("clear-opt").addEventListener("click", () => {
 });
 document.getElementById("dl-opt").addEventListener("click", e =>
   saveWorkbook(buildOptWorkbook(opt.filtered), "Internal.xlsx", e.currentTarget));
+
+/* ====================================== RETARGETING WEB & CTV - INTERNAL
+   File: the platform's "web retargeting" export, as .xlsx (sheets "Date" and "Date & Banner") or as .csv
+   (UTF-16 or UTF-8 text with the tables "Date_Table" and "Date & Banner_Table"). The file name is not checked.
+   All views use the Date & Banner table (the most detailed one, and the only one with banners);
+   the Date table is only used to check that both tables have the same totals. TOTAL rows are skipped.
+   Cost per visit is always cost / visits (the file's own column shows 0.00 when there are no visits).
+   CTV cost per visit: Client tab CSV if loaded, otherwise the Optimization tab CSV (whole period, no filters).
+   Combined cost per visit = (retargeting cost + CTV cost) / (retargeting visits + CTV visits);
+   the filters of this tab only change the retargeting part. */
+let rt = null; // { rows, name, check }
+const RT_FILTERS = [["line", "Line item"], ["banner", "Banner"], ["date", "Date"]];
+const RT_SEARCH = new Set(["line", "banner"]);
+const rtKey = s => String(s ?? "").toLowerCase().replace(/\s+/g, "");
+
+// Accepts 1234.56, 1,234.56, 1.234,56, 1234,56
+function rtNum(v) {
+  if (typeof v === "number") return v;
+  let s = String(v ?? "").replace(/[^\d.,-]/g, "");
+  if (!s) return 0;
+  const lc = s.lastIndexOf(","), ld = s.lastIndexOf(".");
+  if (lc > -1 && ld > -1) s = lc > ld ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
+  else if (lc > -1) s = s.replace(",", ".");
+  const n = Number(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Dates to YYYY-MM-DD (accepts DD/MM/YYYY, YYYY-MM-DD and real Excel dates)
+function rtDate(v) {
+  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  const s = String(v ?? "").trim();
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  return s;
+}
+
+function rtCell(v) {
+  if (v == null) return "";
+  if (v instanceof Date) return v;
+  if (typeof v === "object") {
+    if ("result" in v) return rtCell(v.result);
+    if (Array.isArray(v.richText)) return v.richText.map(x => x.text).join("");
+    if ("text" in v) return String(v.text);
+    return "";
+  }
+  return v;
+}
+
+/* Finds a table inside an array of rows: the header row must contain Date, Line Item, Tracked Ads, Clicks, Visits, Cost
+   (and a Banner column when withBanner). Data rows run until a blank row or the TOTAL row. */
+function rtFindTable(aoa, withBanner) {
+  for (let i = 0; i < aoa.length; i++) {
+    const keys = aoa[i].map(rtKey);
+    const col = k => keys.indexOf(k);
+    const b = keys.findIndex(k => k.startsWith("banner"));
+    const need = { date: col("date"), line: col("lineitem"), ads: col("trackedads"), clicks: col("clicks"), visits: col("visits"), cost: col("cost") };
+    if (Object.values(need).some(n => n < 0) || (withBanner ? b < 0 : b >= 0)) continue;
+    const rows = [];
+    for (let j = i + 1; j < aoa.length; j++) {
+      const r = aoa[j];
+      const first = String(rtCell(r[need.date]) ?? "").trim();
+      if (!first && r.every(c => String(rtCell(c) ?? "").trim() === "")) break;
+      if (rtKey(first) === "total") break;
+      if (!first) continue;
+      rows.push({
+        date: rtDate(rtCell(r[need.date])), line: String(rtCell(r[need.line]) ?? "").trim(),
+        banner: withBanner ? String(rtCell(r[b]) ?? "").trim() : "",
+        ads: rtNum(rtCell(r[need.ads])), clicks: rtNum(rtCell(r[need.clicks])),
+        visits: rtNum(rtCell(r[need.visits])), cost: rtNum(rtCell(r[need.cost]))
+      });
+    }
+    return rows;
+  }
+  return null;
+}
+
+async function rtReadFile(file) {
+  const buf = await file.arrayBuffer();
+  if (/\.xlsx$/i.test(file.name)) {
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buf);
+    const sheetAoa = name => {
+      const ws = wb.worksheets.find(w => rtKey(w.name) === rtKey(name));
+      if (!ws) return [];
+      const aoa = [];
+      for (let r = 1; r <= ws.rowCount; r++) {
+        const row = ws.getRow(r), arr = [];
+        for (let c = 1; c <= Math.max(ws.columnCount, row.cellCount); c++) arr.push(row.getCell(c).value);
+        aoa.push(arr);
+      }
+      return aoa;
+    };
+    return { banner: rtFindTable(sheetAoa("Date & Banner"), true), date: rtFindTable(sheetAoa("Date"), false) };
+  }
+  // CSV / text export: detect UTF-16 or UTF-8 by its byte-order mark, then let PapaParse detect the delimiter
+  const b = new Uint8Array(buf.slice(0, 3));
+  const enc = b[0] === 0xFF && b[1] === 0xFE ? "utf-16le" : b[0] === 0xFE && b[1] === 0xFF ? "utf-16be" : "utf-8";
+  const text = new TextDecoder(enc).decode(buf).replace(/^\uFEFF/, "");
+  const firstData = text.split(/\r?\n/).find(l => /line item/i.test(l)) || "";
+  const delimiter = firstData.includes("\t") ? "\t" : firstData.split(";").length > firstData.split(",").length ? ";" : ",";
+  const aoa = Papa.parse(text, { delimiter, skipEmptyLines: false }).data;
+  return { banner: rtFindTable(aoa, true), date: rtFindTable(aoa, false) };
+}
+
+async function loadRt(file) {
+  const err = document.getElementById("err-rt");
+  err.textContent = "";
+  if (!/\.(csv|xlsx)$/i.test(file.name)) { err.textContent = `"${file.name}" is not an .xlsx or .csv file.`; return; }
+  let res;
+  try { res = await rtReadFile(file); }
+  catch (e) { err.textContent = "Could not read the file: " + (e.message || e); return; }
+  if (!res.banner) {
+    err.textContent = "This file has no Date & Banner table (columns Date, Line Item, Banner/Adgroups, Tracked Ads, Clicks, Visits, Cost per Visit, Cost). Check that you dropped it on the right tab.";
+    return;
+  }
+  if (!res.banner.length) { err.textContent = "The Date & Banner table has no data rows."; return; }
+  let check = "";
+  if (res.date && res.date.length) {
+    const s = (l, k) => l.reduce((a, r) => a + r[k], 0);
+    // CSV exports round each row's cost to 2 decimals, so allow up to half a cent of rounding per row
+    const tol = 0.005 * (res.date.length + res.banner.length) + 0.01;
+    if (Math.abs(s(res.date, "cost") - s(res.banner, "cost")) > tol || s(res.date, "visits") !== s(res.banner, "visits"))
+      check = `The Date table (${fDec.format(s(res.date, "cost"))} cost, ${fInt.format(s(res.date, "visits"))} visits) and the Date & Banner table ` +
+              `(${fDec.format(s(res.banner, "cost"))} cost, ${fInt.format(s(res.banner, "visits"))} visits) do not match. This tab uses the Date & Banner table.`;
+  }
+  rt = { rows: res.banner, name: file.name, check };
+  compactDrop("drop-rt", file.name, "Drop another file or click to replace it");
+  buildRtFilters();
+  renderRt();
+}
+
+function buildRtFilters() {
+  const box = document.getElementById("filters-rt");
+  box.innerHTML = RT_FILTERS.map(([k, label]) => {
+    const vals = [...new Set(rt.rows.map(r => r[k]))].sort((a, b) => String(a).localeCompare(String(b), "en", { numeric: true }));
+    const search = RT_SEARCH.has(k)
+      ? `<input type="search" class="ms-search" placeholder="Search ${label.toLowerCase()}…" aria-label="Search ${label}"><div class="ms-none" hidden>No matches</div>` : "";
+    return `<details class="ms" data-key="${k}"><summary><span>${label}</span><small>All</small></summary>
+      <div class="opts">${search}${vals.map(v => `<label data-text="${esc(foldText(v))}"><input type="checkbox" value="${esc(v)}">${esc(v)}</label>`).join("")}</div></details>`;
+  }).join("");
+  box.querySelectorAll("details.ms").forEach(d => {
+    d.addEventListener("toggle", () => {
+      if (d.open) box.querySelectorAll("details.ms").forEach(o => { if (o !== d) o.open = false; });
+      if (d.open) {
+        const o = d.querySelector(".opts");
+        o.classList.remove("ms-right");
+        if (o.getBoundingClientRect().right > document.documentElement.clientWidth - 8) o.classList.add("ms-right");
+      }
+    });
+    d.addEventListener("change", e => {
+      if (e.target.classList.contains("ms-search")) return;
+      const n = d.querySelectorAll("input[type=checkbox]:checked").length;
+      d.querySelector("small").textContent = n ? `${n} selected` : "All";
+      renderRt();
+    });
+    const s = d.querySelector(".ms-search");
+    if (s) {
+      const run = () => {
+        const q = foldText(s.value.trim());
+        let shown = 0;
+        d.querySelectorAll(".opts label").forEach(l => { const ok = !q || l.dataset.text.includes(q); l.hidden = !ok; if (ok) shown++; });
+        d.querySelector(".ms-none").hidden = shown > 0;
+      };
+      s.addEventListener("input", run);
+      d.addEventListener("toggle", () => { if (d.open) s.focus(); else { s.value = ""; run(); } });
+    }
+  });
+}
+
+// CTV totals: Client CSV first, otherwise the Optimization CSV
+function rtCtv() {
+  if (atr && atr.rows) return { src: "Client CSV", cost: atr.rows.reduce((a, r) => a + r.cost, 0), visits: atr.rows.reduce((a, r) => a + r.visits, 0) };
+  if (opt && opt.rows) return { src: "Optimization CSV", cost: opt.rows.reduce((a, r) => a + r.cost, 0), visits: opt.rows.reduce((a, r) => a + r.visits, 0) };
+  return null;
+}
+
+function rtRank(rows, keyFn) {
+  const m = new Map();
+  rows.forEach(r => {
+    const k = keyFn(r);
+    const g = m.get(k) || { row: r, ads: 0, clicks: 0, cost: 0, visits: 0 };
+    g.ads += r.ads; g.clicks += r.clicks; g.cost += r.cost; g.visits += r.visits; m.set(k, g);
+  });
+  const all = [...m.values()].map(g => ({ ...g, cpv: g.visits > 0 ? g.cost / g.visits : null }));
+  const withV = all.filter(g => g.visits > 0).sort((a, b) => a.cpv - b.cpv || b.visits - a.visits);
+  const noV = all.filter(g => g.visits === 0).sort((a, b) => a.cost - b.cost);
+  return [...withV, ...noV];
+}
+
+const RT_TABLES = [
+  { title: "Cost per visit by line item", head: "Line item", key: r => r.line, label: g => g.row.line },
+  { title: "Cost per visit by banner", head: "Banner", key: r => r.banner + "\u0001" + r.line, label: g => g.row.banner, sub: g => g.row.line },
+  { title: "Cost per visit by date", head: "Date", key: r => r.date, label: g => g.row.date }
+];
+
+function renderRt() {
+  if (!rt) return;
+  const active = [...document.querySelectorAll("#filters-rt details.ms")].map(d => ({
+    key: d.dataset.key, vals: new Set([...d.querySelectorAll("input[type=checkbox]:checked")].map(i => i.value))
+  })).filter(f => f.vals.size);
+  const rows = rt.rows.filter(r => active.every(f => f.vals.has(String(r[f.key]))));
+
+  const R = { cost: rows.reduce((a, r) => a + r.cost, 0), visits: rows.reduce((a, r) => a + r.visits, 0) };
+  const C = rtCtv();
+  const cpv = (c, v) => v ? fDec.format(c / v) : "—";
+  const sub = (v, c) => `${fInt.format(v)} visits · ${fDec.format(c)} cost`;
+  document.getElementById("kpis-rt").innerHTML =
+    `<div class="kpi"><div class="v">${cpv(R.cost, R.visits)}</div><div class="l">Retargeting cost per visit</div><div class="s">${sub(R.visits, R.cost)}</div></div>` +
+    `<div class="kpi"><div class="v">${C ? cpv(C.cost, C.visits) : "—"}</div><div class="l">CTV cost per visit</div>` +
+      `<div class="s">${C ? sub(C.visits, C.cost) + " · from " + C.src : "Load the Client or Optimization CSV in its tab"}</div></div>` +
+    `<div class="kpi hl"><div class="v">${C ? cpv(R.cost + C.cost, R.visits + C.visits) : "—"}</div><div class="l">Combined cost per visit (Retargeting + CTV)</div>` +
+      `<div class="s">${C ? sub(R.visits + C.visits, R.cost + C.cost) : "Needs the CTV data"}</div></div>`;
+
+  const notice = document.getElementById("notice-rt");
+  notice.hidden = !rt.check;
+  notice.textContent = rt.check;
+
+  document.getElementById("out-rt").hidden = false;
+  renderRtEvolution(rows);
+
+  document.getElementById("tables-rt").innerHTML = RT_TABLES.map(tb => {
+    const list = rtRank(rows, tb.key);
+    const nGood = Math.min(5, list.filter(g => g.visits > 0).length);
+    const badFrom = Math.max(nGood, list.length - 5);
+    const body = list.length ? list.map((g, i) => {
+      const cls = i < nGood ? "good" : i >= badFrom ? "bad" : "";
+      return `<tr class="${cls}"><td class="n rk">${i + 1}</td>
+        <td class="lbl">${brk(tb.label(g))}${tb.sub ? `<span class="sub">${brk(tb.sub(g))}</span>` : ""}</td>
+        <td class="n">${fInt.format(g.ads)}</td><td class="n">${fInt.format(g.clicks)}</td>
+        <td class="n">${fInt.format(g.visits)}</td><td class="n">${fDec.format(g.cost)}</td>
+        <td class="n cpv">${g.cpv == null ? (g.cost > 0 ? "No visits" : "—") : fDec.format(g.cpv)}</td></tr>`;
+    }).join("") : `<tr><td colspan="7" class="empty">No data for the current filters</td></tr>`;
+    return `<div class="rt"><h3>${tb.title}</h3>
+      <div class="legend"><i class="g"></i>Best 5<i class="r"></i>Worst 5 · ${fInt.format(list.length)} row${list.length === 1 ? "" : "s"}</div>
+      <div class="scroll"><table><thead><tr><th class="n">#</th><th>${tb.head}</th><th class="n">Tracked Ads</th><th class="n">Clicks</th>
+      <th class="n">Visits</th><th class="n">Cost</th><th class="n">Cost per visit</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+  }).join("");
+
+  document.getElementById("info-rt").textContent = `${fInt.format(rows.length)} of ${fInt.format(rt.rows.length)} rows`;
+  const T = { ads: rows.reduce((a, r) => a + r.ads, 0), clicks: rows.reduce((a, r) => a + r.clicks, 0) };
+  document.getElementById("tbl-rt").innerHTML =
+    `<thead><tr><th>Date</th><th>Line Item</th><th>Banner/Adgroups</th><th class="n">Tracked Ads</th><th class="n">Clicks</th>` +
+    `<th class="n">Visits</th><th class="n">Cost per Visit</th><th class="n">Cost</th></tr></thead>` +
+    `<tbody>${rows.length ? rows.map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.line)}</td><td>${esc(r.banner)}</td>` +
+      `<td class="n">${fInt.format(r.ads)}</td><td class="n">${fInt.format(r.clicks)}</td><td class="n">${fInt.format(r.visits)}</td>` +
+      `<td class="n${r.visits ? "" : " empty"}">${r.visits ? fDec.format(r.cost / r.visits) : "No visits"}</td><td class="n">${fDec.format(r.cost)}</td></tr>`).join("")
+      : `<tr><td colspan="8" class="empty">No rows match the filters. Clear some filters to see data.</td></tr>`}</tbody>` +
+    `<tfoot><tr><td>Total</td><td></td><td></td><td class="n">${fInt.format(T.ads)}</td><td class="n">${fInt.format(T.clicks)}</td>` +
+    `<td class="n">${fInt.format(R.visits)}</td><td class="n">${cpv(R.cost, R.visits)}</td><td class="n">${fDec.format(R.cost)}</td></tr></tfoot>`;
+  document.getElementById("out-rt").hidden = false;
+}
+
+/* Daily cost per visit evolution (Retargeting tab): CTV only until the day before retargeting starts
+   (first date in the retargeting file), then CTV + retargeting together until the last retargeting date.
+   CTV by day comes from the Optimization CSV (the Client CSV has no dates); the filters of this tab only change
+   the retargeting part. Daily cost per visit = (CTV cost + retargeting cost) / (CTV visits + retargeting visits). */
+function rtEvolution(rows) {
+  if (!opt || !opt.rows || !rt) return null;
+  const start = rt.rows.reduce((m, r) => (!m || r.date < m ? r.date : m), "");
+  const end = rt.rows.reduce((m, r) => (r.date > m ? r.date : m), "");
+  const m = new Map();
+  const day = d => m.get(d) || (m.set(d, { date: d, cCost: 0, cVis: 0, rCost: 0, rVis: 0 }), m.get(d));
+  opt.rows.forEach(r => { if (r.date <= end) { const g = day(r.date); g.cCost += r.cost; g.cVis += r.visits; } });
+  rows.forEach(r => { const g = day(r.date); g.rCost += r.cost; g.rVis += r.visits; });
+  return {
+    start,
+    days: [...m.values()].sort((a, b) => a.date.localeCompare(b.date)).map(g => {
+      const combined = g.date >= start, cost = g.cCost + (combined ? g.rCost : 0), vis = g.cVis + (combined ? g.rVis : 0);
+      return { ...g, phase: combined ? "CTV + Retargeting" : "CTV only", cpv: vis ? cost / vis : null };
+    })
+  };
+}
+
+function renderRtEvolution(rows) {
+  const box = document.getElementById("chart-rt"), tbl = document.getElementById("tbl-rt-evo");
+  const ev = rtEvolution(rows);
+  if (!ev) {
+    box.innerHTML = `<div class="none">Load the optimization CSV in the “CTV Attribution report Optimization - Internal” tab to see the daily evolution, then come back to this tab.</div>`;
+    tbl.innerHTML = "";
+    return;
+  }
+  const days = ev.days;
+  // Table
+  tbl.innerHTML =
+    `<thead><tr><th>Date</th><th>Phase</th><th class="n">CTV cost</th><th class="n">CTV visits</th>` +
+    `<th class="n">Retargeting cost</th><th class="n">Retargeting visits</th><th class="n">Cost per visit</th></tr></thead>` +
+    `<tbody>${days.map(d => { const c = d.phase !== "CTV only"; return `<tr><td>${esc(d.date)}</td><td>${d.phase}</td>` +
+      `<td class="n">${fDec.format(d.cCost)}</td><td class="n">${fInt.format(d.cVis)}</td>` +
+      `<td class="n${c ? "" : " empty"}">${c ? fDec.format(d.rCost) : "—"}</td><td class="n${c ? "" : " empty"}">${c ? fInt.format(d.rVis) : "—"}</td>` +
+      `<td class="n${d.cpv == null ? " empty" : ""}">${d.cpv == null ? "No visits" : fDec.format(d.cpv)}</td></tr>`; }).join("")}</tbody>`;
+
+  // Chart
+  const vals = days.filter(d => d.cpv != null).map(d => d.cpv);
+  if (!vals.length) { box.innerHTML = `<div class="none">No visits in this period, so there is no cost per visit to plot.</div>`; return; }
+  const W = Math.max(320, box.clientWidth || 800), H = 260, P = { l: 48, r: 16, t: 24, b: 30 };
+  const iw = W - P.l - P.r, ih = H - P.t - P.b;
+  // Round axis steps (1, 2 or 5 × 10^n) so the labels are whole, readable numbers
+  const raw = Math.max(...vals) * 1.1, mag = Math.pow(10, Math.floor(Math.log10(raw)) - 1);
+  const step = [1, 2, 5, 10, 20, 50, 100].map(s => s * mag).find(s => raw / s <= 6);
+  const yMax = Math.ceil(raw / step) * step;
+  const x = i => P.l + (days.length === 1 ? iw / 2 : i * iw / (days.length - 1));
+  const y = v => P.t + ih - v / yMax * ih;
+  const comb = d => d.phase !== "CTV only";
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily cost per visit, CTV and CTV plus retargeting">`;
+  for (let v = 0; v <= yMax + 1e-9; v += step)
+    svg += `<line class="grid" x1="${P.l}" x2="${W - P.r}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-lbl" x="${P.l - 8}" y="${y(v) + 4}" text-anchor="end">${step < 1 ? fDec.format(v) : fInt.format(v)}</text>`;
+  const every = Math.ceil(days.length / Math.max(1, Math.floor(iw / 70)));
+  days.forEach((d, i) => { if (i % every === 0 || i === days.length - 1)
+    svg += `<text class="axis-lbl" x="${x(i)}" y="${H - 8}" text-anchor="middle">${esc(d.date.slice(5))}</text>`; });
+  // Marker where retargeting starts
+  const si = days.findIndex(d => d.date >= ev.start);
+  if (si > 0) svg += `<line class="guide" x1="${x(si)}" x2="${x(si)}" y1="${P.t}" y2="${P.t + ih}"/>` +
+    `<text class="axis-lbl" x="${x(si) + 4}" y="${P.t - 8}">Retargeting starts</text>`;
+  // Segments between consecutive days with visits; a day without visits leaves a gap. Colour = phase of the later day.
+  for (let i = 1; i < days.length; i++) {
+    const a = days[i - 1], b = days[i];
+    if (a.cpv != null && b.cpv != null)
+      svg += `<line class="line${comb(b) ? " comb" : ""}" x1="${x(i - 1)}" y1="${y(a.cpv)}" x2="${x(i)}" y2="${y(b.cpv)}"/>`;
+  }
+  svg += `<line class="guide" id="rt-guide" x1="0" x2="0" y1="${P.t}" y2="${P.t + ih}" visibility="hidden"/>`;
+  days.forEach((d, i) => { if (d.cpv != null) svg += `<circle class="pt${comb(d) ? " comb" : ""}" data-i="${i}" cx="${x(i)}" cy="${y(d.cpv)}" r="4"/>`; });
+  days.forEach((d, i) => {
+    const half = days.length === 1 ? iw / 2 : iw / (days.length - 1) / 2;
+    svg += `<rect class="hit" data-i="${i}" x="${x(i) - half}" y="${P.t}" width="${half * 2}" height="${ih}"/>`;
+  });
+  svg += `</svg><div class="chart-legend"><span><i class="l1"></i>CTV only</span><span><i class="l2"></i>CTV + Retargeting</span></div><div class="tip" hidden></div>`;
+  box.innerHTML = svg;
+
+  const tip = box.querySelector(".tip"), guide = box.querySelector("#rt-guide"), svgEl = box.querySelector("svg");
+  const hide = () => { tip.hidden = true; guide.setAttribute("visibility", "hidden"); box.querySelectorAll(".pt.on").forEach(c => c.classList.remove("on")); };
+  box.querySelectorAll(".hit").forEach(h => {
+    h.addEventListener("mouseenter", () => {
+      hide();
+      const i = +h.dataset.i, d = days[i], k = svgEl.getBoundingClientRect().width / W;
+      guide.setAttribute("x1", x(i)); guide.setAttribute("x2", x(i)); guide.setAttribute("visibility", "visible");
+      const pt = box.querySelector(`.pt[data-i="${i}"]`);
+      if (pt) pt.classList.add("on");
+      tip.innerHTML = `${esc(d.date)} · ${d.phase}<br><b>${d.cpv == null ? "No visits" : "Cost per visit: " + fDec.format(d.cpv)}</b>`;
+      tip.style.left = Math.min(Math.max(x(i) * k, 90), svgEl.getBoundingClientRect().width - 90) + "px";
+      tip.style.top = (d.cpv == null ? P.t + ih / 2 : y(d.cpv)) * k + "px";
+      tip.hidden = false;
+    });
+  });
+  svgEl.addEventListener("mouseleave", hide);
+}
+
+let rtChartTimer;
+window.addEventListener("resize", () => { clearTimeout(rtChartTimer); rtChartTimer = setTimeout(() => { if (rt) renderRt(); }, 150); });
+
+setupDrop("drop-rt", "file-rt", loadRt);
+document.getElementById("clear-rt").addEventListener("click", () => {
+  document.querySelectorAll("#filters-rt input[type=checkbox]").forEach(i => i.checked = false);
+  document.querySelectorAll("#filters-rt details.ms small").forEach(s => s.textContent = "All");
+  renderRt();
+});
+// Refresh the CTV cards whenever the tab is opened (picks up a Client or Optimization CSV loaded afterwards)
+document.getElementById("tab-rt").addEventListener("click", renderRt);
 
 /* Prevent a file dropped outside the drop zone from opening in the browser */
 ["dragover", "drop"].forEach(ev => window.addEventListener(ev, e => {
