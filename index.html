@@ -1289,11 +1289,13 @@ function renderRtEvolution(rows) {
   const days = ev.days;
   // Table
   tbl.innerHTML =
-    `<thead><tr><th>Date</th><th>Phase</th><th class="n">CTV cost</th><th class="n">CTV visits</th>` +
-    `<th class="n">Retargeting cost</th><th class="n">Retargeting visits</th><th class="n">Cost per visit</th></tr></thead>` +
+    `<thead><tr><th>Date</th><th>Phase</th><th class="n">CTV cost</th><th class="n">CTV visits</th><th class="n">CTV cost per visit</th>` +
+    `<th class="n">Retargeting cost</th><th class="n">Retargeting visits</th><th class="n">Retargeting cost per visit</th><th class="n">Cost per visit</th></tr></thead>` +
     `<tbody>${days.map(d => { const c = d.phase !== "CTV only"; return `<tr><td>${esc(d.date)}</td><td>${d.phase}</td>` +
       `<td class="n">${fDec.format(d.cCost)}</td><td class="n">${fInt.format(d.cVis)}</td>` +
+      `<td class="n${d.cVis ? "" : " empty"}">${d.cVis ? fDec.format(d.cCost / d.cVis) : "No visits"}</td>` +
       `<td class="n${c ? "" : " empty"}">${c ? fDec.format(d.rCost) : "—"}</td><td class="n${c ? "" : " empty"}">${c ? fInt.format(d.rVis) : "—"}</td>` +
+      `<td class="n${c && d.rVis ? "" : " empty"}">${!c ? "—" : d.rVis ? fDec.format(d.rCost / d.rVis) : "No visits"}</td>` +
       `<td class="n${d.cpv == null ? " empty" : ""}">${d.cpv == null ? "No visits" : fDec.format(d.cpv)}</td></tr>`; }).join("")}</tbody>`;
 
   // Chart
