@@ -327,6 +327,10 @@ const COLS_OPT = ["campaign_name", "order_name", "line_item_name", "line_item_id
                   "app_id", "dealid", "date", "hour", "impressions", "cost", "visits"];
 const SHOW_OPT = [...COLS_OPT, "cost_per_visit"];
 const NUM_OPT = new Set(["hour", "impressions", "cost", "visits"]);
+/* Second optimization format (e.g. ctv_attribution_telethon_YYYYMMDD.csv): no campaign, order, banner or targeting group;
+   "line_item" is used as line_item_name and "conversions" is ignored. The tab detects the format from the columns. */
+const COLS_OPT2 = ["line_item", "line_item_id", "dealid", "app_id", "device_type", "device_vendor", "date", "hour", "cost", "impressions", "visits"];
+const OPT2_KEY = { line_item: "line_item_name" };          // file column -> internal key
 // IDs are read as text: app_id mixes numbers and names (e.g. "titan_os").
 // In Excel, line_item_id and dealid are written as numbers; app_id always as text.
 const PAGE = 100;
@@ -672,13 +676,49 @@ let opt = null; // { rows, name, filtered, page }
 const FILTERS = [["order_name", "Order"], ["line_item_name", "Line item"], ["banner", "Banner"], ["date", "Date"],
                  ["app_id", "App ID"], ["dealid", "Deal ID"], ["hour", "Hour"]];
 
-function prepOpt(raw) {
+function prepOpt(raw, cols) {
+  cols = cols || COLS_OPT;
   return raw.map(r => {
     const o = {};
-    COLS_OPT.forEach(k => { o[k] = NUM_OPT.has(k) ? (Number(r[k]) || 0) : (r[k] ?? ""); });
+    cols.forEach(c => { const k = OPT2_KEY[c] && cols === COLS_OPT2 ? OPT2_KEY[c] : c; o[k] = NUM_OPT.has(k) ? (Number(r[c]) || 0) : (r[c] ?? ""); });
     o.cost_per_visit = o.visits > 0 ? o.cost / o.visits : null;
     return o;
   });
+}
+
+// Reads the optimization CSV and tells which format it is: "std" (current) or "alt" (line_item, device_type, device_vendor…)
+function parseOptCsv(file) {
+  const err = document.getElementById("err-opt");
+  err.textContent = "";
+  return new Promise(resolve => {
+    if (!/\.csv$/i.test(file.name)) { err.textContent = `"${file.name}" is not a CSV. Please upload a .csv file.`; return resolve(null); }
+    Papa.parse(file, {
+      header: true, skipEmptyLines: true, dynamicTyping: false,
+      complete: res => {
+        const cols = res.meta.fields || [];
+        const fmt = COLS_OPT.every(c => cols.includes(c)) ? "std" : COLS_OPT2.every(c => cols.includes(c)) ? "alt" : null;
+        if (!fmt) {
+          const missing = COLS_OPT.filter(c => !cols.includes(c));
+          err.textContent = `This file is missing these columns: ${missing.join(", ")}. Check that you dropped it on the right tab.`;
+          return resolve(null);
+        }
+        if (!res.data.length) { err.textContent = "The file has no data rows."; return resolve(null); }
+        resolve({ fmt, data: res.data });
+      },
+      error: e => { err.textContent = "Could not read the file: " + e.message; resolve(null); }
+    });
+  });
+}
+
+// Columns, filters and banner views for the loaded format (the current format keeps exactly what it had)
+function optLayout(fmt) {
+  if (fmt === "alt") return {
+    show: [...COLS_OPT2.map(c => OPT2_KEY[c] || c), "cost_per_visit"],
+    label: { line_item_name: "line_item" },
+    filters: FILTERS.filter(([k]) => k !== "order_name" && k !== "banner"),
+    hasBanner: false
+  };
+  return { show: SHOW_OPT, label: {}, filters: FILTERS, hasBanner: true };
 }
 
 // Filters of the Optimization tab with a search box inside the dropdown
@@ -688,7 +728,7 @@ const foldText = s => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/
 
 function buildFilters() {
   const box = document.getElementById("filters-opt");
-  box.innerHTML = FILTERS.map(([k, label]) => {
+  box.innerHTML = opt.layout.filters.map(([k, label]) => {
     const vals = [...new Set(opt.rows.map(r => r[k]))].sort((a, b) =>
       String(a).localeCompare(String(b), "es", { numeric: true }));
     const search = SEARCH_FILTERS.has(k)
@@ -771,9 +811,9 @@ function renderOpt() {
     : (k === "impressions" || k === "visits") ? `<td class="n">${fInt.format(v)}</td>`
     : `<td class="${num.has(k) ? "n" : ""}">${esc(v)}</td>`;
   document.getElementById("tbl-opt").innerHTML =
-    `<thead><tr>${SHOW_OPT.map(h => `<th class="${num.has(h) ? "n" : ""}">${h}</th>`).join("")}</tr></thead>` +
-    `<tbody>${slice.length ? slice.map(r => `<tr>${SHOW_OPT.map(k => cell(k, r[k])).join("")}</tr>`).join("")
-      : `<tr><td colspan="${SHOW_OPT.length}" class="empty">No rows match the filters. Clear some filters to see data.</td></tr>`}</tbody>`;
+    `<thead><tr>${opt.layout.show.map(h => `<th class="${num.has(h) ? "n" : ""}">${opt.layout.label[h] || h}</th>`).join("")}</tr></thead>` +
+    `<tbody>${slice.length ? slice.map(r => `<tr>${opt.layout.show.map(k => cell(k, r[k])).join("")}</tr>`).join("")
+      : `<tr><td colspan="${opt.layout.show.length}" class="empty">No rows match the filters. Clear some filters to see data.</td></tr>`}</tbody>`;
 
   document.getElementById("pager-opt").innerHTML = pages > 1
     ? `<button class="btn ghost" id="pg-prev" ${opt.page === 0 ? "disabled" : ""}>Previous</button>
@@ -830,7 +870,7 @@ function renderWidgets(rows) {
   const list = (title, cls, arr, dim) => `<div class="rank ${cls}"><h4>${title}</h4>${arr.length
     ? `<ol>${arr.map(g => item(g, dim)).join("")}</ol>` : `<div class="none">No data for the current filters</div>`}</div>`;
 
-  document.getElementById("widgets-opt").innerHTML = DIMS.map(dim => {
+  document.getElementById("widgets-opt").innerHTML = DIMS.filter(dim => opt.layout.hasBanner || dim.title !== "Banners").map(dim => {
     const r = rankBy(rows, dim.key);
     return `<div class="w"><h3>${dim.title} by cost per visit</h3><div class="cols">
       ${list("Best 5", "best", r.best, dim)}${list("Worst 5", "worst", r.worst, dim)}</div></div>`;
@@ -887,7 +927,7 @@ const TABLES = [
 ];
 
 function renderRankTables(rows) {
-  document.getElementById("tables-opt").innerHTML = TABLES.map(tb => {
+  document.getElementById("tables-opt").innerHTML = TABLES.filter(tb => opt.layout.hasBanner || tb.exportId !== "banner").map(tb => {
     const list = orderAll(rows, tb.key);
     const nGood = Math.min(5, list.filter(g => g.visits > 0).length);
     const badFrom = Math.max(nGood, list.length - 5);
@@ -963,35 +1003,40 @@ function buildOptWorkbook(rows) {
   const fmts = { impressions: XL.int, cost: XL.eur4, visits: XL.int, cost_per_visit: XL.eur,
                  line_item_id: "0", app_id: "@", dealid: "0" };
   widths.cost_per_visit = 15;
-  ws.columns = SHOW_OPT.map(k => ({ header: k, key: k, width: widths[k] || 12,
+  const show = opt.layout.show;
+  const L = k => String.fromCharCode(65 + show.indexOf(k)); // column letter of a key (fewer than 26 columns)
+  const [cI, cC, cV] = [L("impressions"), L("cost"), L("visits")];
+  widths.device_type = 18; widths.device_vendor = 18;
+  ws.columns = show.map(k => ({ header: opt.layout.label[k] || k, key: k, width: widths[k] || 12,
     style: { font: XL.font, ...(fmts[k] ? { numFmt: fmts[k] } : {}) } }));
   rows.forEach((r, i) => {
-    const o = { ...r }, n = i + 2;
-    o.cost_per_visit = { formula: `IF(M${n}=0,"",L${n}/M${n})`, result: r.cost_per_visit == null ? "" : r.cost_per_visit };
+    const o = {}, n = i + 2;
+    show.forEach(k => { o[k] = r[k]; });
+    o.cost_per_visit = { formula: `IF(${cV}${n}=0,"",${cC}${n}/${cV}${n})`, result: r.cost_per_visit == null ? "" : r.cost_per_visit };
     ["line_item_id", "dealid"].forEach(k => { if (/^\d{1,15}$/.test(o[k])) o[k] = Number(o[k]); });
     ws.addRow(o);
   });
   const last = rows.length + 1;
   const T = { imp: sum(rows, "impressions"), cost: sum(rows, "cost"), vis: sum(rows, "visits") };
   const t = last + 1;
-  const tot = ws.addRow({ campaign_name: "Total",
-    impressions: { formula: `SUM(K2:K${last})`, result: T.imp }, cost: { formula: `SUM(L2:L${last})`, result: T.cost },
-    visits: { formula: `SUM(M2:M${last})`, result: T.vis },
-    cost_per_visit: { formula: `IF(M${t}=0,"",L${t}/M${t})`, result: T.vis ? T.cost / T.vis : "" } });
+  const tot = ws.addRow({ [show[0]]: "Total",
+    impressions: { formula: `SUM(${cI}2:${cI}${last})`, result: T.imp }, cost: { formula: `SUM(${cC}2:${cC}${last})`, result: T.cost },
+    visits: { formula: `SUM(${cV}2:${cV}${last})`, result: T.vis },
+    cost_per_visit: { formula: `IF(${cV}${t}=0,"",${cC}${t}/${cV}${t})`, result: T.vis ? T.cost / T.vis : "" } });
   tot.eachCell({ includeEmpty: true }, c => {
     c.font = { ...XL.font, bold: true };
     c.border = { top: { style: "thin" }, bottom: { style: "double" } };
   });
-  styleHeader(ws, SHOW_OPT.length);
-  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: last, column: SHOW_OPT.length } };
+  styleHeader(ws, show.length);
+  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: last, column: show.length } };
   return wb;
 }
 
 setupDrop("drop-opt", "file-opt", async file => {
-  const raw = await parseCsv(file, COLS_OPT, "err-opt");
-  if (!raw) return;
-  const rows = prepOpt(raw);
-  opt = { rows, filtered: rows, page: 0, name: baseName(file.name) };
+  const res = await parseOptCsv(file);
+  if (!res) return;
+  const rows = prepOpt(res.data, res.fmt === "alt" ? COLS_OPT2 : COLS_OPT);
+  opt = { rows, filtered: rows, page: 0, name: baseName(file.name), fmt: res.fmt, layout: optLayout(res.fmt) };
   compactDrop("drop-opt", file.name, "Drop another CSV or click to replace it");
   buildFilters();
   renderOpt();
